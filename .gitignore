@@ -1,0 +1,27 @@
+# Dataset images (~7 GB, keep local / confidential)
+OK/
+NOTOKAY/
+*.bmp
+
+# Generated benchmark outputs
+benchmark_results.csv
+benchmark_summary.json
+results_samples/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+
+# Node / frontend
+frontend/node_modules/
+frontend/dist/
+
+# Tooling / OS
+.github/modernize/
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
