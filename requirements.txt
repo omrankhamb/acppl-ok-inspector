@@ -1,7 +1,7 @@
 # Core Computer Vision, Math & Deep Learning
 opencv-python     # Image I/O, resizing, HSV/grayscale conversion, contours, ellipses, drawing
 numpy             # Fast numerical arrays for sub-pixel math, roughness %, and burr %
-# torch           # PyTorch (install separately for your CPU/GPU) — runs StickerOKNet CNN
+torch             # PyTorch (CPU or CUDA build) — required by sticker_verifier.py for StickerOKNet CNN
 
 # Web Backend API Server
 fastapi           # REST API framework (/api/inspect, /api/track, /api/tts, /api/health)

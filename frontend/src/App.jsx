@@ -10,7 +10,7 @@
  *   2. 4 KPI Cards     : Total, Approved (OK), Rejected (NOT OK), First-Pass Yield.
  *   3. Left Panel      : File drag-and-drop upload OR Live Camera viewfinder with
  *                        real-time vector tracking overlay (`/api/track`) that draws
- *                        hole ring, GO-pin, burr alert, and any-color sticker box!
+ *                        hole ring, GO-pin, burr alert, and green sticker box!
  *   4. Right Stage     : Verdict banner, Overlay / Original / Split image tabs,
  *                        2x Bore Zoom thumbnail, Stage 1 & 2 tolerance gauges,
  *                        and fullscreen image lightbox modal.
@@ -62,7 +62,7 @@ import {
 
 const MAX_ROUGHNESS_PCT = 1.105;
 const MAX_BURR_PCT = 4.82;
-const MIN_STICKER_RATIO = 1.15;
+const MIN_STICKER_RATIO = 1.10;
 
 export default function App() {
   // Core inspection state
@@ -100,6 +100,7 @@ export default function App() {
   const streamRef = useRef(null);
   const fileInputRef = useRef(null);
   const mobileSnapInputRef = useRef(null);
+  const baumerSettingsTimerRef = useRef(null);
   const [liveHoleInfo, setLiveHoleInfo] = useState(null);
 
   // Baumer VCXU-32C Industrial Camera state
@@ -111,6 +112,7 @@ export default function App() {
   });
   const [baumerFrameUrl, setBaumerFrameUrl] = useState('');
   const [baumerBusy, setBaumerBusy] = useState(false);
+  const [baumerManualOverride, setBaumerManualOverride] = useState(false);
 
   // Poll live Baumer preview frame when Baumer tab is open and camera is connected
   useEffect(() => {
@@ -202,6 +204,15 @@ export default function App() {
     } catch {
       // Ignore
     }
+  }
+
+  function updateBaumerSettingDebounced(patch) {
+    if (baumerSettingsTimerRef.current) {
+      clearTimeout(baumerSettingsTimerRef.current);
+    }
+    baumerSettingsTimerRef.current = setTimeout(() => {
+      updateBaumerSetting(patch);
+    }, 180);
   }
 
   async function captureAndInspectBaumer() {
@@ -379,6 +390,9 @@ export default function App() {
 
     return () => {
       window.removeEventListener('keydown', onKeyDown);
+      if (baumerSettingsTimerRef.current) {
+        clearTimeout(baumerSettingsTimerRef.current);
+      }
       stopCamera();
       stopFemaleSpeech();
     };
@@ -930,6 +944,18 @@ export default function App() {
                     </div>
 
                     <div className="jlr-subcard p-2 px-3 mb-3 small">
+                      <div className="d-flex justify-content-between align-items-center mb-2">
+                        <span className="fw-semibold text-white">Camera Exposure Mode</span>
+                        <button
+                          type="button"
+                          className={`btn btn-sm py-0 px-2 ${
+                            baumerManualOverride ? 'btn-warning text-dark' : 'btn-outline-success'
+                          }`}
+                          onClick={() => setBaumerManualOverride((v) => !v)}
+                        >
+                          {baumerManualOverride ? 'Manual Override ON' : 'Natural (Locked)'}
+                        </button>
+                      </div>
                       <div className="d-flex justify-content-between text-slate-muted mb-1">
                         <span>Exposure (&micro;s)</span>
                         <strong className="text-white">
@@ -939,14 +965,15 @@ export default function App() {
                       <input
                         type="range"
                         className="form-range mb-2"
-                        min="10000"
+                        min="5000"
                         max="250000"
-                        step="5000"
+                        step="2500"
+                        disabled={!baumerManualOverride}
                         value={baumerStatus.exposure ?? 100000}
                         onChange={(e) => {
                           const val = Number(e.target.value);
                           setBaumerStatus((p) => ({ ...p, exposure: val }));
-                          updateBaumerSetting({ exposure: val });
+                          updateBaumerSettingDebounced({ exposure: val });
                         }}
                       />
                       <div className="d-flex justify-content-between text-slate-muted mb-1">
@@ -957,17 +984,23 @@ export default function App() {
                       </div>
                       <input
                         type="range"
-                        className="form-range mb-0"
+                        className="form-range mb-1"
                         min="0"
                         max="20"
                         step="0.5"
+                        disabled={!baumerManualOverride}
                         value={baumerStatus.gain ?? 0}
                         onChange={(e) => {
                           const val = Number(e.target.value);
                           setBaumerStatus((p) => ({ ...p, gain: val }));
-                          updateBaumerSetting({ gain: val });
+                          updateBaumerSettingDebounced({ gain: val });
                         }}
                       />
+                      <div className="text-slate-muted" style={{ fontSize: '0.70rem' }}>
+                        {baumerManualOverride
+                          ? 'Manual sliders active — adjust carefully to avoid white blowout.'
+                          : 'Natural camera exposure is preserved on connect & capture.'}
+                      </div>
                     </div>
 
                     <div className="d-grid gap-2">
@@ -996,7 +1029,7 @@ export default function App() {
                     <BsBullseye className="fs-1 text-info mb-2" />
                     <h3 className="h6 fw-bold text-white mb-1">Baumer VCXU-32C Camera</h3>
                     <p className="small text-slate-muted mb-3">
-                      Close Baumer Camera Explorer first, then click Connect to stream live 2048&times;1536 BGR8 frames directly into the inspector.
+                      Close Baumer Camera Explorer first, then click Connect to capture natural live BGR8 frames (exposure is left untouched).
                     </p>
                     <button
                       type="button"
@@ -1185,9 +1218,9 @@ export default function App() {
               <div className="jlr-subcard p-2 px-3 d-flex align-items-start gap-2">
                 <BsPatchCheckFill className="text-warning mt-1 flex-shrink-0" />
                 <div>
-                  <strong className="text-white">2. Any-Color &ldquo;ACPPL OK&rdquo; Sticker:</strong>
+                  <strong className="text-white">2. Green &ldquo;ACPPL OK&rdquo; Sticker:</strong>
                   <div className="text-slate-muted">
-                    Color-invariant CNN verifier (Green, Yellow, White, Blue, Orange) at any 360&deg; angle.
+                    Tight HSV green detection + PyTorch CNN verification at any 360&deg; angle.
                   </div>
                 </div>
               </div>
@@ -1304,6 +1337,17 @@ export default function App() {
                   </button>
                 </div>
               </div>
+
+              {/* Over-exposure Warning Banner (Read-only diagnostic; never alters camera/image) */}
+              {result.exposure_warning && (
+                <div
+                  className="alert alert-warning d-flex align-items-center gap-2 py-2 px-3 mb-3 rounded-3 small fw-semibold"
+                  role="alert"
+                >
+                  <BsExclamationTriangleFill className="flex-shrink-0" />
+                  <span>{result.exposure_warning}</span>
+                </div>
+              )}
 
               {/* Multi-View Visual Stage */}
               <div className="stage-container mb-3">

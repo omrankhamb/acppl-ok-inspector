@@ -15,11 +15,10 @@ phone) and runs two smart checks:
      - Fits an outer reference ellipse with outlier protection (ignoring camera
        tilt, burrs, and glare spikes) and computes Rim Roughness % and P99 Burr %.
      - Simulates a factory "GO-Gauge Pin" (maximum inscribed circle).
-  2. STAGE 2 — ANY-COLOR 'ACPPL OK' STICKER CHECK (OpenCV + PyTorch CNN):
-     - Delegates to `sticker_verifier.py` (`ColorInvariantStickerDetector`).
-     - Finds rectangular stickers of ANY color (Green, Yellow, White, Blue,
-       Orange, Red, Cyan) at any 360-degree angle and verifies the genuine
-       printed "OK" structure using the trained `StickerOKNet` neural network.
+  2. STAGE 2 — GREEN 'ACPPL OK' STICKER CHECK (OpenCV + PyTorch CNN):
+     - Delegates to `sticker_verifier.py` (`GreenStickerDetector`).
+     - Finds the vivid green rectangular sticker at any 360-degree angle with tight
+       HSV bounds and verifies printed dark-ink 'OK' structure using `StickerOKNet`.
 
 LIBRARIES USED AND WHY WE NEED THEM:
   - __future__.annotations : Lets us write modern Python type hints cleanly.
@@ -47,7 +46,7 @@ from typing import List, Optional, Tuple
 import cv2
 import numpy as np
 
-from sticker_verifier import ColorInvariantStickerDetector
+from sticker_verifier import GreenStickerDetector
 
 
 # ==============================================================================
@@ -86,7 +85,7 @@ class InspectionConfig:
     mm_per_pixel: float = 0.0
     min_go_pin_mm: float = 0.0
 
-    # Any-color 'ACPPL OK' sticker size and shape limits.
+    # Green 'ACPPL OK' sticker size and shape limits.
     min_sticker_to_hole_ratio: float = 1.10
     min_sticker_area_px: float = 14000.0
     min_sticker_aspect: float = 0.72
@@ -165,6 +164,8 @@ class InspectionResult:
     working_resolution: Tuple[int, int]
     hole: HoleMetrics
     sticker: StickerMetrics
+    overexposed_pct: float = 0.0
+    exposure_warning: str = ""
 
 
 # ==============================================================================
@@ -184,8 +185,8 @@ class InspectionResult:
 #        |               |-> fit_outer_ellipse_ransac()     : Glare-proof reference ellipse
 #        |               |-> evaluate_ellipse_r_norm()      : Roughness % & P99 Burr %
 #        |               |-> cv2.distanceTransform()        : Virtual GO-Gauge Pin
-#        |---> 3. _inspect_sticker()        : ColorInvariantStickerDetector.detect()
-#        |         |-> 7 color-band masks + dark-border white mask
+#        |---> 3. _inspect_sticker()        : GreenStickerDetector.detect()
+#        |         |-> Tight HSV green mask + RGB green-excess + washed-out recovery
 #        |         |-> warp_quad_to_normalized_patch() -> 64x64 grayscale patch
 #        |         |-> StickerOKNet CNN (4 rotations) -> verifies printed "OK"
 #        |---> 4. Priority Verdict Rules:
@@ -355,20 +356,20 @@ def fit_outer_ellipse_ransac(
 #   - _inspect_hole()             : Finds the hole across 3 lighting modes.
 #   - _measure_hole_from_binary() : Refines rim sub-pixel, fits RANSAC ellipse,
 #                                   measures burr %, roughness %, and GO-pin size.
-#   - _inspect_sticker()          : Calls ColorInvariantStickerDetector (CNN).
+#   - _inspect_sticker()          : Calls GreenStickerDetector (CNN).
 #   - inspect_image()             : Combines both stages into PASS/REJECT verdict.
 #   - track_live_frame()          : Fast ~12 ms tracker for live webcam boxes.
 #   - render_overlay()            : Draws colored boxes, ellipse, burr dots, banner.
 class JaguarInspector:
-    """Hybrid Sub-Pixel RANSAC Bore Metrology + Any-Color CNN Sticker Inspector."""
+    """Hybrid Sub-Pixel Bore Metrology + Green-Only CNN Sticker Inspector."""
 
     def __init__(self, config: Optional[InspectionConfig] = None):
         """Initialize settings, CLAHE contrast enhancer, and the PyTorch CNN sticker detector."""
         self.cfg = config or InspectionConfig()
         # CLAHE boosts local contrast unevenly lit webcam/phone photos without blowing out highlights.
         self._clahe = cv2.createCLAHE(clipLimit=2.2, tileGridSize=(8, 8))
-        # Load the trained any-color 'ACPPL OK' sticker verifier once at startup (fast reuse).
-        self.sticker_detector = ColorInvariantStickerDetector()
+        # Load the trained green 'ACPPL OK' sticker verifier once at startup (fast reuse).
+        self.sticker_detector = GreenStickerDetector()
 
     def normalize_working_image(
         self, img: np.ndarray, target_long_edge: Optional[int] = None
@@ -400,7 +401,7 @@ class JaguarInspector:
     ) -> Tuple[StickerMetrics, Optional[np.ndarray]]:
         """
         HOW IT WORKS:
-        Calls `ColorInvariantStickerDetector.detect()` (in sticker_verifier.py)
+        Calls `GreenStickerDetector.detect()` (in sticker_verifier.py)
         passing the detected hole center & area so:
           - The circular backlit hole is never mistaken for a white sticker.
           - The sticker size is checked relative to the hole (>= 1.10x hole area).
@@ -421,6 +422,7 @@ class JaguarInspector:
         self,
         bw_img: np.ndarray,
         gray: np.ndarray,
+        bgr_img: np.ndarray,
         thresh_val: float,
         invert: bool,
         mode_name: str,
@@ -494,6 +496,28 @@ class JaguarInspector:
                 or hull_circ < self.cfg.min_hull_circularity
             ):
                 continue
+
+            # Reject strongly green-tinted interiors (prevents locking onto the
+            # bright green circle inside the printed letter 'O' on the OK sticker).
+            bgr_roi = bgr_img[y : y + bh, x : x + bw]
+            inner_cnt_mask = np.zeros((bh, bw), dtype=np.uint8)
+            cv2.drawContours(inner_cnt_mask, [cnt_local], -1, 255, -1)
+            er_k = np.ones((5, 5), dtype=np.uint8)
+            eroded = cv2.erode(inner_cnt_mask, er_k, iterations=1)
+            sample_mask = eroded if np.count_nonzero(eroded) >= 40 else inner_cnt_mask
+            if np.count_nonzero(sample_mask) >= 20:
+                hsv_roi = cv2.cvtColor(bgr_roi, cv2.COLOR_BGR2HSV)
+                b_ch, g_ch, r_ch = cv2.split(bgr_roi.astype(np.float32))
+                g_excess = g_ch - 0.5 * (r_ch + b_ch)
+                s_mask = sample_mask > 0
+                green_px = (
+                    (hsv_roi[:, :, 0][s_mask] >= 35)
+                    & (hsv_roi[:, :, 0][s_mask] <= 92)
+                    & (hsv_roi[:, :, 1][s_mask] >= 60)
+                    & (g_excess[s_mask] > 20.0)
+                )
+                if float(np.mean(green_px)) > 0.45:
+                    continue
 
             if require_ring_contrast:
                 pad_r = max(10, int(round(0.22 * max(bw, bh))))
@@ -703,6 +727,7 @@ class JaguarInspector:
         hole, draw = self._measure_hole_from_binary(
             bw_primary,
             gray_smooth,
+            img,
             float(self.cfg.backlight_thresh),
             invert=False,
             mode_name="backlit_140",
@@ -727,6 +752,7 @@ class JaguarInspector:
             hole, draw = self._measure_hole_from_binary(
                 bw_alt,
                 gray_blur,
+                img,
                 tv,
                 invert=False,
                 mode_name=f"clahe_otsu_{int(tv)}",
@@ -746,6 +772,7 @@ class JaguarInspector:
                 hole, draw = self._measure_hole_from_binary(
                     bw_dark,
                     raw_blur,
+                    img,
                     tv,
                     invert=True,
                     mode_name=f"dark_hole_{int(tv)}",
@@ -767,7 +794,7 @@ class JaguarInspector:
           1. Starts stopwatch (`time.perf_counter()`).
           2. Normalizes resolution to 2048 px long edge.
           3. Runs Stage 1 (`_inspect_hole`) to measure bore & burr quality.
-          4. Runs Stage 2 (`_inspect_sticker`) to detect & CNN-verify any-color OK sticker.
+          4. Runs Stage 2 (`_inspect_sticker`) to detect & CNN-verify green OK sticker.
           5. Applies priority verdict rules:
                - Missing hole or burr defect -> NOTOKAY / "holeundersize" (highest priority)
                - Clean hole, missing sticker -> NOTOKAY / "okstickermissing"
@@ -811,6 +838,19 @@ class JaguarInspector:
             pred_cls = "OK"
             reason = f"PASS: Clean Bore & {sticker_metrics.color_name} 'ACPPL OK' Sticker Verified"
 
+        # Measure frame saturation (read-only warning — NEVER alters the natural image!)
+        work_small_v = cv2.cvtColor(
+            cv2.resize(work_img, (max(32, work_w // 4), max(32, work_h // 4)), interpolation=cv2.INTER_AREA),
+            cv2.COLOR_BGR2HSV,
+        )[:, :, 2]
+        overexposed_pct = round(float(np.mean(work_small_v >= 250)) * 100.0, 2)
+        exposure_warning = ""
+        if overexposed_pct >= 25.0:
+            exposure_warning = (
+                f"Over-exposed frame ({overexposed_pct:.1f}% blown-out white) — "
+                "use natural/lower lighting or exposure for reliable sticker detection."
+            )
+
         dt_ms = (time.perf_counter() - t0) * 1000.0
         result = InspectionResult(
             filename=filename,
@@ -822,6 +862,8 @@ class JaguarInspector:
             working_resolution=(work_w, work_h),
             hole=hole_metrics,
             sticker=sticker_metrics,
+            overexposed_pct=overexposed_pct,
+            exposure_warning=exposure_warning,
         )
 
         overlay = None
@@ -1122,7 +1164,7 @@ def main() -> None:
     in the terminal, printing a 1-line summary per image and optionally saving annotated JPGs.
     """
     parser = argparse.ArgumentParser(
-        description="Jaguar Land Rover Hybrid Sub-Pixel RANSAC + Any-Color CNN Inspector"
+        description="Jaguar Land Rover Hybrid Sub-Pixel Bore + Green Sticker CNN Inspector"
     )
     parser.add_argument("input", help="Path to an image (.bmp/.png/.jpg/.webp) or folder of images")
     parser.add_argument(

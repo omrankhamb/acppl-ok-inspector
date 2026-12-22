@@ -70,10 +70,7 @@ class BaumerCamera:
                 else:
                     cam.Connect()
 
-                try:
-                    cam.f.ExposureTime.Set(100000)  # 100 ms default
-                except Exception:
-                    pass
+                # Keep the camera's natural/current exposure & gain unmodified (do not override ExposureTime).
                 try:
                     if cam.f.PixelFormat.GetEnumValueList().IsReadable("BGR8"):
                         cam.f.PixelFormat.SetString("BGR8")
@@ -119,9 +116,13 @@ class BaumerCamera:
                 img = self.camera.GetImage()
                 if not img.IsEmpty():
                     arr = img.GetNPArray()
-                    # Ensure contiguous 3-channel BGR uint8 array for OpenCV
-                    if arr is not None and arr.ndim == 3:
-                        return np.ascontiguousarray(arr)
+                    # Ensure contiguous 3-channel BGR uint8 array for OpenCV (preserving natural pixel values)
+                    if arr is not None:
+                        if arr.ndim == 2:
+                            import cv2
+                            return np.ascontiguousarray(cv2.cvtColor(arr, cv2.COLOR_GRAY2BGR))
+                        if arr.ndim == 3:
+                            return np.ascontiguousarray(arr)
             except Exception as e:
                 self.last_error = f"Frame capture error: {e}"
                 print(f"Baumer frame capture error: {e}")

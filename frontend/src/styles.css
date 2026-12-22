@@ -312,8 +312,8 @@ body {
   width: 112px;
   height: 112px;
   border-radius: 50%;
-  border: 2px dashed rgba(52, 211, 153, 0.78);
-  box-shadow: 0 0 0 999px rgba(2, 6, 23, 0.22);
+  border: 2px dashed rgba(52, 211, 153, 0.85);
+  background: transparent;
   position: relative;
 }
 
