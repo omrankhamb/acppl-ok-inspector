@@ -1,9 +1,17 @@
 /**
- * Female Voice Pack Assistant for Jaguar Land Rover Vision AOI.
+ * ============================================================================
+ * FILE: frontend/src/voiceAssistant.js
+ * PURPOSE: Female Voice Verdict Engine (Neural MP3 + Offline Browser Fallback).
+ * ============================================================================
  *
- * Primary Engine : Studio Neural Female TTS (/api/tts backed by Microsoft Edge Neural Voices)
- *                  with instant client-side Blob caching.
- * Fallback Engine: Smart Browser Web Speech Female Voice selector (works 100% offline).
+ * WHAT THIS FILE DOES (IN SIMPLE ENGLISH):
+ * Speaks every inspection verdict out loud so operators don't have to watch the
+ * screen constantly:
+ *   1. Primary Engine  : Calls `POST /api/tts` (Microsoft Edge Neural Female MP3)
+ *                        and caches audio blobs in memory for instant replay.
+ *   2. Offline Fallback: Uses the browser's built-in Web Speech API
+ *                        (`window.speechSynthesis`) when offline or selected.
+ * No extra npm packages are needed.
  */
 
 export const DEFAULT_VOICE_PACKS = [
@@ -48,6 +56,14 @@ const FEMALE_NAME_HINTS =
 const MALE_NAME_HINTS =
   /\b(david|mark|guy|ryan|george|james|daniel|richard|christopher|eric|steffan|liam|prabhat|ravi|male|man)\b/i;
 
+/**
+ * HOW IT WORKS:
+ * Searches the device's built-in browser voices (`window.speechSynthesis.getVoices()`)
+ * and picks the clearest English female voice in priority order:
+ *   1. Natural / Online / Google female English voice
+ *   2. Named OS female voice (Zira, Hazel, Heera, Samantha, etc.)
+ *   3. Any non-male English voice (or first available voice as last resort).
+ */
 export function pickBestBrowserFemaleVoice() {
   if (typeof window === 'undefined' || !window.speechSynthesis) return null;
   const voices = window.speechSynthesis.getVoices() || [];
@@ -76,6 +92,7 @@ export function pickBestBrowserFemaleVoice() {
   return nonMale || pool[0];
 }
 
+/** Stops any active Neural MP3 audio or browser speech immediately and invalidates older pending requests. */
 export function stopFemaleSpeech() {
   speakToken += 1;
   if (activeAudio) {
@@ -96,6 +113,7 @@ export function stopFemaleSpeech() {
   }
 }
 
+/** Offline speech engine using the browser's built-in Web Speech API (works with zero internet). */
 function speakBrowserFallback(text, token, onStart, onEnd) {
   if (typeof window === 'undefined' || !window.speechSynthesis) {
     onEnd?.();
@@ -129,6 +147,13 @@ function speakBrowserFallback(text, token, onStart, onEnd) {
   }
 }
 
+/**
+ * HOW IT WORKS (MAIN VOICE FUNCTION):
+ *   1. Cancels any currently speaking audio and increments `speakToken` so stale fetches are ignored.
+ *   2. If user chose offline browser voice -> calls `speakBrowserFallback()`.
+ *   3. Checks `audioBlobCache` in browser RAM first; otherwise POSTs to `/api/tts` and caches the MP3 URL.
+ *   4. Plays the MP3 via `new Audio(url)`; automatically falls back to offline speech if anything fails.
+ */
 export async function speakFemaleVerdict(
   text,
   voiceId = 'en-US-AriaNeural',

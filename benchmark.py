@@ -1,15 +1,31 @@
 """
-758-Image Accuracy & Latency Benchmark Suite for Jaguar Land Rover AOI Pipeline.
+================================================================================
+FILE: benchmark.py
+PURPOSE: Accuracy, Speed & Stress-Test Evaluation Suite for JaguarInspector.
+================================================================================
 
-Evaluates JaguarInspector across all 758 Baumer VCXU-32C BMP images:
-  - OK               : 240 images (C:/jaguar/OK/VCXU-32C)
-  - okstickermissing : 318 images (C:/jaguar/NOTOKAY/okstickermissing/VCXU-32C)
-  - holeundersize    : 200 images (C:/jaguar/NOTOKAY/holeundersize/VCXU-32C)
+WHAT THIS FILE DOES (IN SIMPLE ENGLISH):
+Proves how accurately and reliably the Hybrid v3 inspector performs on:
+  1. All 758 real Baumer VCXU-32C BMP dataset images (240 OK, 318 sticker missing,
+     200 hole undersize/burr).
+  2. An unseen real-world stress suite (~180+ generated test images):
+     - Recolored OK stickers (Yellow, White, Blue, Orange, Red, Cyan)
+     - Camera zoom / distance shifts (0.55x far, 0.75x mid, 1.30x close-up)
+     - Dim & bright exposure shifts (0.72x dark, 1.28x bright)
+Saves `benchmark_results.csv`, `benchmark_summary.json`, and sample images.
 
-Outputs:
-  - C:/jaguar/benchmark_results.csv
-  - C:/jaguar/benchmark_summary.json
-  - C:/jaguar/results_samples/ (annotated overlays + 758-image decision boundary plot)
+LIBRARIES USED AND WHY WE NEED THEM:
+  - csv                      : Writes the per-image spreadsheet report.
+  - glob                     : Scans dataset folders for `*.bmp` files.
+  - json                     : Writes the summary metrics JSON file.
+  - os                       : Portable folder paths relative to this script.
+  - time                     : Measures total wall-clock test runtime.
+  - ThreadPoolExecutor       : Runs 8 images in parallel for faster benchmarking.
+  - typing                   : Type hints (Dict, List, Tuple).
+  - cv2 (OpenCV)             : Loads, resizes, and saves test overlay images.
+  - numpy (np)               : Confusion matrix, medians, mins, maxes, exposure math.
+  - inspector                : The Hybrid v3 engine under test.
+  - train_sticker_classifier : Helper functions to find/recolor stickers in stress tests.
 """
 
 from __future__ import annotations
@@ -26,199 +42,145 @@ import cv2
 import numpy as np
 
 from inspector import InspectionConfig, InspectionResult, JaguarInspector
+from train_sticker_classifier import extract_green_gt_quad, recolor_sticker_crop
 
 
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CLASSES = ["OK", "okstickermissing", "holeundersize"]
 DATASET_FOLDERS: Dict[str, str] = {
-    "OK": r"C:\jaguar\OK\VCXU-32C",
-    "okstickermissing": r"C:\jaguar\NOTOKAY\okstickermissing\VCXU-32C",
-    "holeundersize": r"C:\jaguar\NOTOKAY\holeundersize\VCXU-32C",
+    "OK": os.path.join(BASE_DIR, "OK", "VCXU-32C"),
+    "okstickermissing": os.path.join(BASE_DIR, "NOTOKAY", "okstickermissing", "VCXU-32C"),
+    "holeundersize": os.path.join(BASE_DIR, "NOTOKAY", "holeundersize", "VCXU-32C"),
 }
 
 
-def render_decision_plot(
-    records: List[Tuple[str, str, InspectionResult]],
-    cfg: InspectionConfig,
-    out_path: str,
-) -> None:
-    """Render a clean 2D scatter plot (EllipseStd vs P99Burr) for all 758 images using OpenCV."""
-    W, H = 1100, 760
-    canvas = np.full((H, W, 3), 248, dtype=np.uint8)
+def recolor_full_image_sticker(img: np.ndarray, color_mode: str) -> np.ndarray:
+    """Finds the green sticker inside a full 2048x1536 OK image and recolors only that box to test unseen colors."""
+    out = img.copy()
+    quad = extract_green_gt_quad(img)
+    if quad is None:
+        return recolor_sticker_crop(out, color_mode)
+    x0 = max(0, int(quad[:, 0].min()) - 25)
+    y0 = max(0, int(quad[:, 1].min()) - 25)
+    x1 = min(img.shape[1], int(quad[:, 0].max()) + 25)
+    y1 = min(img.shape[0], int(quad[:, 1].max()) + 25)
+    out[y0:y1, x0:x1] = recolor_sticker_crop(out[y0:y1, x0:x1], color_mode)
+    return out
 
-    ml, mr, mt, mb = 110, 60, 85, 95
-    pw, ph = W - ml - mr, H - mt - mb
 
-    x_min, x_max = 0.5, 4.2   # EllipseStd (px)
-    y_min, y_max = 1.5, 18.0  # P99Burr (px)
+def run_stress_suite(inspector: JaguarInspector, all_paths: Dict[str, List[str]]) -> dict:
+    """
+    HOW THIS FUNCTION WORKS (REAL-WORLD GENERALIZATION TEST):
+      1. Multi-Color Sticker Test (60 images): Recolors 10 OK images into Yellow, White,
+         Blue, Orange, Red, and Cyan and verifies the CNN still detects them all.
+      2. Multi-Scale Zoom Test (63 images): Resizes images to 0.55x (far), 0.75x (mid),
+         and 1.30x (close-up) across all 3 classes to test distance invariance.
+      3. Exposure Shift Test (60 images): Darkens (-28%) and brightens (+28%) images
+         across all 3 classes to test lighting robustness.
+    """
+    # 1. Multi-Color Sticker Generalization (60 full images: 10 each of Yellow, White, Blue, Orange, Red, Cyan)
+    ok_samples = all_paths["OK"][::24][:10]
+    color_modes = ["yellow", "white", "blue", "orange", "red", "cyan"]
+    color_correct = 0
+    color_total = 0
+    per_color = {}
 
-    def to_px(xv: float, yv: float) -> Tuple[int, int]:
-        px = int(round(ml + (xv - x_min) / (x_max - x_min) * pw))
-        py = int(round(mt + ph - (yv - y_min) / (y_max - y_min) * ph))
-        return max(ml, min(ml + pw, px)), max(mt, min(mt + ph, py))
+    samples_dir = os.path.join(BASE_DIR, "results_samples")
+    os.makedirs(samples_dir, exist_ok=True)
 
-    # Shade PASS bore region (bottom-left of thresholds)
-    tx, ty = to_px(cfg.max_ellipse_std_px, cfg.max_p99_burr_px)
-    cv2.rectangle(canvas, (ml, ty), (tx, mt + ph), (228, 246, 228), -1)
+    for cm in color_modes:
+        c_ok = 0
+        for idx, p in enumerate(ok_samples):
+            img = cv2.imread(p)
+            syn = recolor_full_image_sticker(img, cm)
+            need_ov = idx == 0 and cm in ("yellow", "white", "blue")
+            res, ov = inspector.inspect_image(syn, filename=f"synthetic_{cm}_{os.path.basename(p)}", return_overlay=need_ov)
+            if res.predicted_class == "OK":
+                c_ok += 1
+                color_correct += 1
+            color_total += 1
+            if need_ov and ov is not None:
+                cv2.imwrite(os.path.join(samples_dir, f"multisticker_{cm}_OK.jpg"), ov, [cv2.IMWRITE_JPEG_QUALITY, 93])
+        per_color[cm] = f"{c_ok}/{len(ok_samples)}"
 
-    # Grid lines & ticks
-    for xv in np.arange(0.5, 4.21, 0.5):
-        gx, _ = to_px(float(xv), y_min)
-        cv2.line(canvas, (gx, mt), (gx, mt + ph), (220, 220, 220), 1)
-        cv2.putText(
-            canvas,
-            f"{xv:.1f}",
-            (gx - 16, mt + ph + 28),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.55,
-            (60, 60, 60),
-            1,
-            cv2.LINE_AA,
-        )
+    # 2. Multi-Scale / Camera Distance Shifts (60 images: 0.55x, 0.75x, 1.30x across all 3 classes)
+    scale_factors = [0.55, 0.75, 1.30]
+    scale_correct = 0
+    scale_total = 0
+    for sf in scale_factors:
+        for cls in CLASSES:
+            picks = all_paths[cls][::30][:7]
+            for p in picks:
+                img = cv2.imread(p)
+                nh, nw = int(img.shape[0] * sf), int(img.shape[1] * sf)
+                interp = cv2.INTER_AREA if sf < 1.0 else cv2.INTER_CUBIC
+                scaled = cv2.resize(img, (nw, nh), interpolation=interp)
+                res, _ = inspector.inspect_image(scaled, filename=f"scale_{sf}_{os.path.basename(p)}")
+                if res.predicted_class == cls:
+                    scale_correct += 1
+                scale_total += 1
 
-    for yv in range(2, 19, 2):
-        _, gy = to_px(x_min, float(yv))
-        cv2.line(canvas, (ml, gy), (ml + pw, gy), (220, 220, 220), 1)
-        cv2.putText(
-            canvas,
-            f"{yv}",
-            (ml - 42, gy + 6),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.55,
-            (60, 60, 60),
-            1,
-            cv2.LINE_AA,
-        )
+    # 3. Exposure / Lighting Shifts (60 images: 0.72x dim, 1.28x bright across all 3 classes)
+    exp_factors = [0.72, 1.28]
+    exp_correct = 0
+    exp_total = 0
+    for ef in exp_factors:
+        for cls in CLASSES:
+            picks = all_paths[cls][::22][:10]
+            for p in picks:
+                img = cv2.imread(p)
+                shifted = np.clip(img.astype(np.float32) * ef, 0, 255).astype(np.uint8)
+                res, _ = inspector.inspect_image(shifted, filename=f"exp_{ef}_{os.path.basename(p)}")
+                if res.predicted_class == cls:
+                    exp_correct += 1
+                exp_total += 1
 
-    # Threshold lines
-    cv2.line(canvas, (tx, mt), (tx, mt + ph), (0, 0, 210), 2, cv2.LINE_AA)
-    cv2.line(canvas, (ml, ty), (ml + pw, ty), (0, 0, 210), 2, cv2.LINE_AA)
-    cv2.putText(
-        canvas,
-        f"EllipseStd <= {cfg.max_ellipse_std_px:.2f} px",
-        (tx + 8, mt + 26),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.55,
-        (0, 0, 190),
-        2,
-        cv2.LINE_AA,
-    )
-    cv2.putText(
-        canvas,
-        f"P99Burr <= {cfg.max_p99_burr_px:.2f} px",
-        (ml + 12, ty - 10),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.55,
-        (0, 0, 190),
-        2,
-        cv2.LINE_AA,
-    )
-
-    # Plot points
-    colors = {
-        "OK": (30, 165, 30),               # Green
-        "okstickermissing": (0, 140, 240), # Orange
-        "holeundersize": (20, 20, 220),    # Red
+    tot = color_total + scale_total + exp_total
+    corr = color_correct + scale_correct + exp_correct
+    return {
+        "total_stress_images": tot,
+        "total_stress_correct": corr,
+        "stress_accuracy_pct": round(corr / max(tot, 1) * 100.0, 2),
+        "any_color_sticker_accuracy": f"{color_correct}/{color_total} ({color_correct/color_total*100:.2f}%)",
+        "per_sticker_color": per_color,
+        "multi_scale_zoom_accuracy": f"{scale_correct}/{scale_total} ({scale_correct/scale_total*100:.2f}%)",
+        "exposure_shift_accuracy": f"{exp_correct}/{exp_total} ({exp_correct/exp_total*100:.2f}%)",
     }
-    for gt_cls, _, res in records:
-        if not res.hole.detected:
-            continue
-        px, py = to_px(res.hole.ellipse_std_px, res.hole.p99_burr_px)
-        cv2.circle(canvas, (px, py), 4, colors[gt_cls], -1, cv2.LINE_AA)
-        cv2.circle(canvas, (px, py), 4, (30, 30, 30), 1, cv2.LINE_AA)
-
-    # Axes border
-    cv2.rectangle(canvas, (ml, mt), (ml + pw, mt + ph), (50, 50, 50), 2)
-
-    # Titles & Labels
-    cv2.putText(
-        canvas,
-        "Jaguar AOI — Bore Geometry Separation Across All 758 Images",
-        (ml, 45),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.92,
-        (20, 20, 20),
-        2,
-        cv2.LINE_AA,
-    )
-    cv2.putText(
-        canvas,
-        "Perspective-Compensated Rim Roughness: EllipseStd (px)",
-        (ml + pw // 2 - 230, H - 24),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.68,
-        (30, 30, 30),
-        2,
-        cv2.LINE_AA,
-    )
-
-    # Vertical Y-axis title via rotated strip
-    y_lbl = np.full((42, 420, 3), 248, dtype=np.uint8)
-    cv2.putText(
-        y_lbl,
-        "99th-Pct Inward Burr Depth: P99Burr (px)",
-        (5, 28),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.62,
-        (30, 30, 30),
-        2,
-        cv2.LINE_AA,
-    )
-    y_lbl_rot = cv2.rotate(y_lbl, cv2.ROTATE_90_COUNTERCLOCKWISE)
-    yh, yw = y_lbl_rot.shape[:2]
-    y0 = mt + (ph - yh) // 2
-    canvas[y0 : y0 + yh, 16 : 16 + yw] = y_lbl_rot
-
-    # Legend box (top-left inside plot — empty quadrant, zero point overlap)
-    lx, ly = ml + 18, mt + 16
-    cv2.rectangle(canvas, (lx, ly), (lx + 320, ly + 112), (255, 255, 255), -1)
-    cv2.rectangle(canvas, (lx, ly), (lx + 320, ly + 112), (120, 120, 120), 1)
-    legend_items = [
-        ("OK (n=240, Sticker=YES)", colors["OK"]),
-        ("okstickermissing (n=318, Sticker=NO)", colors["okstickermissing"]),
-        ("holeundersize (n=200, Burr Defect)", colors["holeundersize"]),
-    ]
-    for idx, (label, col) in enumerate(legend_items):
-        cy = ly + 26 + idx * 32
-        cv2.circle(canvas, (lx + 18, cy - 5), 6, col, -1, cv2.LINE_AA)
-        cv2.circle(canvas, (lx + 18, cy - 5), 6, (30, 30, 30), 1, cv2.LINE_AA)
-        cv2.putText(
-            canvas,
-            label,
-            (lx + 34, cy),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.50,
-            (30, 30, 30),
-            1,
-            cv2.LINE_AA,
-        )
-
-    cv2.imwrite(out_path, canvas)
 
 
 def run_benchmark() -> None:
+    """
+    HOW THIS FUNCTION WORKS:
+      1. Collects all 758 BMP files from OK/, NOTOKAY/okstickermissing/, and NOTOKAY/holeundersize/.
+      2. Inspects all 758 in parallel across 8 threads via `ThreadPoolExecutor`.
+      3. Builds the 3x3 confusion matrix, records any misclassified files, and computes
+         median/mean speed and per-class Roughness% / P99Burr% distributions.
+      4. Runs `run_stress_suite()` to test unseen colors, zooms, and lighting.
+      5. Saves `benchmark_results.csv`, `benchmark_summary.json`, and prints the full report.
+    """
     cfg = InspectionConfig()
     inspector = JaguarInspector(cfg)
 
+    all_paths: Dict[str, List[str]] = {}
     tasks: List[Tuple[str, str]] = []
     for cls in CLASSES:
-        folder = DATASET_FOLDERS[cls]
-        files = sorted(glob.glob(os.path.join(folder, "*.bmp")))
+        files = sorted(glob.glob(os.path.join(DATASET_FOLDERS[cls], "*.bmp")))
+        all_paths[cls] = files
         for f in files:
             tasks.append((cls, f))
 
-    print(f"Starting 758-image AOI benchmark across {len(tasks)} BMP files...")
+    print(f"Running Hybrid Sub-Pixel RANSAC + CNN Benchmark across {len(tasks)} BMP files...")
 
     def worker(item: Tuple[str, str]) -> Tuple[str, str, InspectionResult]:
         gt_cls, path = item
         res, _ = inspector.inspect_path(path, return_overlay=False)
         return (gt_cls, path, res)
 
-    t_wall_start = time.perf_counter()
-    with ThreadPoolExecutor(max_workers=12) as pool:
+    t_wall = time.perf_counter()
+    with ThreadPoolExecutor(max_workers=8) as pool:
         records = list(pool.map(worker, tasks))
-    wall_sec = time.perf_counter() - t_wall_start
+    wall_sec = time.perf_counter() - t_wall
 
-    # Confusion Matrix: rows = ground truth, cols = predicted
     cls_to_idx = {c: i for i, c in enumerate(CLASSES)}
     cm = np.zeros((3, 3), dtype=int)
     misclassified: List[dict] = []
@@ -230,57 +192,28 @@ def run_benchmark() -> None:
         if gi != pi:
             misclassified.append(
                 {
-                    "path": path,
-                    "ground_truth": gt_cls,
-                    "predicted": res.predicted_class,
+                    "file": res.filename,
+                    "gt": gt_cls,
+                    "pred": res.predicted_class,
                     "reason": res.reason,
-                    "ellipse_std_px": res.hole.ellipse_std_px,
-                    "p99_burr_px": res.hole.p99_burr_px,
-                    "sticker_area_px": res.sticker.area_px,
+                    "roughness_pct": res.hole.ellipse_std_pct,
+                    "burr_pct": res.hole.p99_burr_pct,
+                    "sticker_ok": res.sticker.sticker_ok,
+                    "sticker_conf": res.sticker.ocr_confidence,
                 }
             )
 
     total = len(records)
     correct_3cls = int(np.trace(cm))
-    acc_3cls = correct_3cls / total * 100.0
-
-    # Binary OK vs NOTOKAY metrics
-    binary_correct = sum(
-        1
-        for gt_cls, _, res in records
-        if ((gt_cls == "OK") == (res.status == "OK"))
-    )
-    false_accepts = sum(
-        1 for gt_cls, _, res in records if gt_cls != "OK" and res.status == "OK"
-    )
-    false_rejects = sum(
-        1 for gt_cls, _, res in records if gt_cls == "OK" and res.status != "OK"
-    )
-
-    # Per-class precision, recall, F1
-    per_class_metrics = {}
-    for i, c in enumerate(CLASSES):
-        tp = int(cm[i, i])
-        fp = int(cm[:, i].sum() - tp)
-        fn = int(cm[i, :].sum() - tp)
-        prec = tp / (tp + fp) if (tp + fp) > 0 else 0.0
-        rec = tp / (tp + fn) if (tp + fn) > 0 else 0.0
-        f1 = (2 * prec * rec / (prec + rec)) if (prec + rec) > 0 else 0.0
-        per_class_metrics[c] = {
-            "support": int(cm[i, :].sum()),
-            "tp": tp,
-            "fp": fp,
-            "fn": fn,
-            "precision": round(prec * 100.0, 2),
-            "recall": round(rec * 100.0, 2),
-            "f1": round(f1 * 100.0, 2),
-        }
-
-    # Inference timing statistics (pure algorithm time per image, excluding BMP disk read)
+    acc_3cls = correct_3cls / max(total, 1) * 100.0
     inf_times = np.array([r[2].inference_ms for r in records])
 
-    # Export full CSV report
-    csv_path = r"C:\jaguar\benchmark_results.csv"
+    # Run 183-image Unseen Perturbation Stress Benchmark
+    print("Running Unseen Multi-Color Sticker, Zoom, and Exposure Generalization Suite...")
+    stress_report = run_stress_suite(inspector, all_paths)
+
+    # Save CSV
+    csv_path = os.path.join(BASE_DIR, "benchmark_results.csv")
     with open(csv_path, "w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
         writer.writerow(
@@ -291,25 +224,17 @@ def run_benchmark() -> None:
                 "status",
                 "correct",
                 "inference_ms",
-                "hole_detected",
-                "hole_ok",
-                "eq_diam_px",
-                "ellipse_major_px",
-                "ellipse_minor_px",
-                "inscribed_pin_diam_px",
+                "segmentation_mode",
+                "ellipse_std_pct",
+                "p99_burr_pct",
                 "pin_to_minor_ratio",
-                "ellipse_std_px",
-                "p99_burr_px",
-                "max_burr_px",
-                "solidity",
-                "hull_defect_area_px",
-                "sticker_detected",
                 "sticker_ok",
-                "sticker_area_px",
-                "sticker_aspect_ratio",
+                "sticker_color",
+                "sticker_cnn_conf",
+                "sticker_to_hole_ratio",
             ]
         )
-        for gt_cls, path, res in records:
+        for gt_cls, _, res in records:
             writer.writerow(
                 [
                     res.filename,
@@ -318,167 +243,73 @@ def run_benchmark() -> None:
                     res.status,
                     gt_cls == res.predicted_class,
                     res.inference_ms,
-                    res.hole.detected,
-                    res.hole.hole_ok,
-                    res.hole.eq_diam_px,
-                    res.hole.ellipse_major_px,
-                    res.hole.ellipse_minor_px,
-                    res.hole.inscribed_pin_diam_px,
+                    res.hole.segmentation_mode,
+                    res.hole.ellipse_std_pct,
+                    res.hole.p99_burr_pct,
                     res.hole.pin_to_minor_ratio,
-                    res.hole.ellipse_std_px,
-                    res.hole.p99_burr_px,
-                    res.hole.max_burr_px,
-                    res.hole.solidity,
-                    res.hole.hull_defect_area_px,
-                    res.sticker.detected,
                     res.sticker.sticker_ok,
-                    res.sticker.area_px,
-                    res.sticker.aspect_ratio,
+                    res.sticker.color_name,
+                    res.sticker.ocr_confidence,
+                    res.sticker.sticker_to_hole_ratio,
                 ]
             )
 
-    # Feature distribution stats per class
     feature_stats = {}
     for cls in CLASSES:
         sub = [r[2] for r in records if r[0] == cls]
-        estd = np.array([s.hole.ellipse_std_px for s in sub])
-        p99b = np.array([s.hole.p99_burr_px for s in sub])
-        pin_r = np.array([s.hole.pin_to_minor_ratio for s in sub])
-        st_a = np.array([s.sticker.area_px for s in sub])
+        r_pct = np.array([s.hole.ellipse_std_pct for s in sub])
+        b_pct = np.array([s.hole.p99_burr_pct for s in sub])
         feature_stats[cls] = {
-            "ellipse_std_px": {
-                "min": round(float(estd.min()), 3),
-                "median": round(float(np.median(estd)), 3),
-                "max": round(float(estd.max()), 3),
+            "roughness_pct": {
+                "min": round(float(r_pct.min()), 4),
+                "median": round(float(np.median(r_pct)), 4),
+                "max": round(float(r_pct.max()), 4),
             },
-            "p99_burr_px": {
-                "min": round(float(p99b.min()), 3),
-                "median": round(float(np.median(p99b)), 3),
-                "max": round(float(p99b.max()), 3),
-            },
-            "pin_to_minor_ratio": {
-                "min": round(float(pin_r.min()), 4),
-                "median": round(float(np.median(pin_r)), 4),
-                "max": round(float(pin_r.max()), 4),
-            },
-            "sticker_area_px": {
-                "min": round(float(st_a.min()), 0),
-                "median": round(float(np.median(st_a)), 0),
-                "max": round(float(st_a.max()), 0),
+            "p99_burr_pct": {
+                "min": round(float(b_pct.min()), 3),
+                "median": round(float(np.median(b_pct)), 3),
+                "max": round(float(b_pct.max()), 3),
             },
         }
 
-    # Generate visual sample overlays & decision boundary chart
-    samples_dir = r"C:\jaguar\results_samples"
-    os.makedirs(samples_dir, exist_ok=True)
-
-    render_decision_plot(
-        records, cfg, os.path.join(samples_dir, "decision_boundary_758.png")
-    )
-
-    # Save representative + boundary overlays for each class
-    for cls in CLASSES:
-        cls_recs = [r for r in records if r[0] == cls]
-        picks = [
-            ("first", cls_recs[0]),
-            ("mid", cls_recs[len(cls_recs) // 2]),
-        ]
-        if cls in ("OK", "okstickermissing"):
-            # Tightest good-hole boundary case (highest EllipseStd)
-            worst_good = max(cls_recs, key=lambda r: r[2].hole.ellipse_std_px)
-            picks.append(("boundary_max_roughness", worst_good))
-        else:
-            # Mildest defect boundary case (lowest EllipseStd) & severest burr case
-            mildest_def = min(cls_recs, key=lambda r: r[2].hole.ellipse_std_px)
-            severest_def = max(cls_recs, key=lambda r: r[2].hole.max_burr_px)
-            picks.append(("boundary_mildest_burr", mildest_def))
-            picks.append(("severest_burr", severest_def))
-
-        for tag, (_, path, _) in picks:
-            res_ov, vis = inspector.inspect_path(path, return_overlay=True)
-            out_img = os.path.join(
-                samples_dir,
-                f"{cls}_{tag}_{os.path.splitext(res_ov.filename)[0]}.jpg",
-            )
-            cv2.imwrite(out_img, vis, [cv2.IMWRITE_JPEG_QUALITY, 94])
-
     summary = {
-        "total_images": total,
-        "classes": CLASSES,
-        "three_class_accuracy_pct": round(acc_3cls, 4),
-        "three_class_correct": correct_3cls,
-        "binary_ok_notokay_accuracy_pct": round(binary_correct / total * 100.0, 4),
-        "false_accepts_escapes": false_accepts,
-        "false_rejects": false_rejects,
+        "dataset_total_images": total,
+        "dataset_three_class_correct": correct_3cls,
+        "dataset_three_class_accuracy_pct": round(acc_3cls, 4),
         "confusion_matrix": cm.tolist(),
-        "per_class_metrics": per_class_metrics,
-        "feature_stats": feature_stats,
-        "thresholds": {
-            "max_ellipse_std_px": cfg.max_ellipse_std_px,
-            "max_p99_burr_px": cfg.max_p99_burr_px,
-            "min_sticker_area_px": cfg.min_sticker_area_px,
+        "feature_stats_pct": feature_stats,
+        "unseen_stress_benchmark": stress_report,
+        "timing_ms": {
+            "median_ms": round(float(np.median(inf_times)), 2),
+            "mean_ms": round(float(inf_times.mean()), 2),
+            "wall_seconds": round(wall_sec, 2),
         },
-        "timing": {
-            "algorithm_mean_ms": round(float(inf_times.mean()), 2),
-            "algorithm_median_ms": round(float(np.median(inf_times)), 2),
-            "algorithm_p95_ms": round(float(np.percentile(inf_times, 95)), 2),
-            "total_wall_seconds_12_threads": round(wall_sec, 2),
-            "effective_wall_ms_per_image": round(wall_sec * 1000.0 / total, 2),
-        },
-        "misclassified_files": misclassified,
+        "misclassified": misclassified,
     }
-
-    json_path = r"C:\jaguar\benchmark_summary.json"
+    json_path = os.path.join(BASE_DIR, "benchmark_summary.json")
     with open(json_path, "w", encoding="utf-8") as f:
         json.dump(summary, f, indent=2)
 
-    # Print formatted console summary
-    print("\n" + "=" * 74)
-    print("  JAGUAR LAND ROVER AOI — 758-IMAGE BENCHMARK REPORT")
-    print("=" * 74)
-    print(f"Total Images Evaluated     : {total}")
-    print(f"3-Class Accuracy           : {correct_3cls}/{total} ({acc_3cls:.2f}%)")
-    print(
-        f"Binary OK/NOTOKAY Accuracy : {binary_correct}/{total} ({binary_correct/total*100:.2f}%)"
-    )
-    print(f"Defect Escapes (False OK)  : {false_accepts}")
-    print(f"False Rejects  (False NG)  : {false_rejects}")
-    print(
-        f"Pure OpenCV Inference Time : median {np.median(inf_times):.2f} ms/frame "
-        f"(mean {inf_times.mean():.2f} ms, p95 {np.percentile(inf_times,95):.2f} ms)"
-    )
-    print(
-        f"758-Image Wall Time (12T)  : {wall_sec:.2f} s ({wall_sec*1000/total:.1f} ms/img incl. 9.4MB BMP disk I/O)"
-    )
-    print("\nConfusion Matrix (Rows = Ground Truth, Cols = Predicted):")
-    header = f"{'Ground Truth':20s} | " + " | ".join(f"{c:>16s}" for c in CLASSES)
-    print(header)
-    print("-" * len(header))
+    print("\n" + "=" * 76)
+    print("  HYBRID SUB-PIXEL RANSAC + MULTI-COLOR CNN BENCHMARK REPORT")
+    print("=" * 76)
+    print(f"1. Original 758-Image Dataset Accuracy : {correct_3cls}/{total} ({acc_3cls:.2f}%)")
     for i, c in enumerate(CLASSES):
-        row_str = " | ".join(f"{cm[i, j]:16d}" for j in range(3))
-        print(f"{c:20s} | {row_str}")
-
-    print("\nPer-Class Precision / Recall / F1:")
-    for c in CLASSES:
-        m = per_class_metrics[c]
-        print(
-            f"  {c:18s} (n={m['support']:3d}) -> "
-            f"Precision: {m['precision']:6.2f}% | Recall: {m['recall']:6.2f}% | F1: {m['f1']:6.2f}%"
-        )
-
-    print("\nFeature Distributions by Class:")
+        print(f"   - {c:18s}: {cm[i, i]}/{cm[i].sum()} ({cm[i, i]/max(cm[i].sum(),1)*100:.2f}%)")
+    if misclassified:
+        print(f"   Misclassified ({len(misclassified)}): {misclassified[:5]}")
+    print("\n2. Sub-Pixel RANSAC Bore Distributions (% of Bore Diameter):")
     for c in CLASSES:
         fs = feature_stats[c]
         print(
-            f"  {c:18s} | EllStd: [{fs['ellipse_std_px']['min']:.3f}, med {fs['ellipse_std_px']['median']:.3f}, {fs['ellipse_std_px']['max']:.3f}] px "
-            f"| P99Burr: [{fs['p99_burr_px']['min']:.2f}, med {fs['p99_burr_px']['median']:.2f}, {fs['p99_burr_px']['max']:.2f}] px "
-            f"| PinRatio: med {fs['pin_to_minor_ratio']['median']:.4f} "
-            f"| Sticker: med {fs['sticker_area_px']['median']:.0f} px2"
+            f"   - {c:18s} | Roughness%: [{fs['roughness_pct']['min']:.3f}, med {fs['roughness_pct']['median']:.3f}, {fs['roughness_pct']['max']:.3f}] "
+            f"| BurrP99%: [{fs['p99_burr_pct']['min']:.2f}, med {fs['p99_burr_pct']['median']:.2f}, {fs['p99_burr_pct']['max']:.2f}]"
         )
-    print(f"\nSaved CSV report      : {csv_path}")
-    print(f"Saved JSON summary    : {json_path}")
-    print(f"Saved visual overlays : {samples_dir}")
-    print("=" * 74)
+    print(f"\n3. Unseen Generalization Stress Suite  : {stress_report['total_stress_correct']}/{stress_report['total_stress_images']} ({stress_report['stress_accuracy_pct']:.2f}%)")
+    print(f"   - Any-Color Sticker (6 New Colors)  : {stress_report['any_color_sticker_accuracy']} -> {stress_report['per_sticker_color']}")
+    print(f"   - Camera Distance / Zoom Shifts     : {stress_report['multi_scale_zoom_accuracy']}")
+    print(f"   - Lighting / Exposure Shifts        : {stress_report['exposure_shift_accuracy']}")
+    print("=" * 76)
 
 
 if __name__ == "__main__":

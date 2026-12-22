@@ -1,7 +1,13 @@
-opencv-python
-numpy
-fastapi
-uvicorn
-python-multipart
-pydantic
-edge-tts
+# Core Computer Vision, Math & Deep Learning
+opencv-python     # Image I/O, resizing, HSV/grayscale conversion, contours, ellipses, drawing
+numpy             # Fast numerical arrays for sub-pixel math, roughness %, and burr %
+# torch           # PyTorch (install separately for your CPU/GPU) — runs StickerOKNet CNN
+
+# Web Backend API Server
+fastapi           # REST API framework (/api/inspect, /api/track, /api/tts, /api/health)
+uvicorn           # High-speed ASGI web server running FastAPI on http://127.0.0.1:8000
+python-multipart  # Parses uploaded image files (multipart/form-data) in FastAPI
+pydantic          # Validates JSON request bodies (such as TTSRequest)
+
+# Voice Announcements
+edge-tts          # Synthesizes natural Microsoft Edge Neural Female MP3 voice audio

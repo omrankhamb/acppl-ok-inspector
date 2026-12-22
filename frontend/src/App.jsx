@@ -1,3 +1,29 @@
+/**
+ * ============================================================================
+ * FILE: frontend/src/App.jsx
+ * PURPOSE: Main React Workstation UI for Jaguar Land Rover Hybrid Vision AOI.
+ * ============================================================================
+ *
+ * WHAT THIS FILE DOES (IN SIMPLE ENGLISH):
+ * Renders the complete operator dashboard in the browser:
+ *   1. Top Navbar      : Backend status dot + Female Voice Pack selector/mute.
+ *   2. 4 KPI Cards     : Total, Approved (OK), Rejected (NOT OK), First-Pass Yield.
+ *   3. Left Panel      : File drag-and-drop upload OR Live Camera viewfinder with
+ *                        real-time vector tracking overlay (`/api/track`) that draws
+ *                        hole ring, GO-pin, burr alert, and any-color sticker box!
+ *   4. Right Stage     : Verdict banner, Overlay / Original / Split image tabs,
+ *                        2x Bore Zoom thumbnail, Stage 1 & 2 tolerance gauges,
+ *                        and fullscreen image lightbox modal.
+ *
+ * LIBRARIES USED AND WHY WE NEED THEM:
+ * - react (`useState`, `useEffect`, `useRef`):
+ *     * `useState`  : Live UI state (result, counters, voice, camera, errors).
+ *     * `useEffect` : Startup API checks + continuous `/api/track` live loop.
+ *     * `useRef`    : Direct handles to `<video>`, `<canvas>`, and file inputs.
+ * - react-icons/bs     : Crisp Bootstrap SVG icons (no external CDN needed).
+ * - ./voiceAssistant.js: Our helper that plays spoken PASS/REJECT verdicts.
+ */
+
 import React, { useEffect, useRef, useState } from 'react';
 import {
   BsArrowCounterclockwise,
@@ -70,9 +96,132 @@ export default function App() {
   const [selectedDeviceId, setSelectedDeviceId] = useState('');
 
   const videoRef = useRef(null);
+  const trackCanvasRef = useRef(null);
   const streamRef = useRef(null);
   const fileInputRef = useRef(null);
   const mobileSnapInputRef = useRef(null);
+  const [liveHoleInfo, setLiveHoleInfo] = useState(null);
+
+  // Gentle live hole-scanning circle overlay (runs alongside green center reticle without flooding Wi-Fi)
+  useEffect(() => {
+    if (!cameraOpen) {
+      setLiveHoleInfo(null);
+      return;
+    }
+    let active = true;
+    const scratchCanvas = document.createElement('canvas');
+
+    function drawHoleOverlay(track) {
+      const video = videoRef.current;
+      const canvas = trackCanvasRef.current;
+      if (!video || !canvas) return;
+      const rect = video.getBoundingClientRect();
+      const cw = Math.max(1, Math.round(rect.width));
+      const ch = Math.max(1, Math.round(rect.height));
+      if (canvas.width !== cw || canvas.height !== ch) {
+        canvas.width = cw;
+        canvas.height = ch;
+      }
+      const ctx = canvas.getContext('2d');
+      ctx.clearRect(0, 0, cw, ch);
+      if (!track?.hole?.detected || !video.videoWidth || !video.videoHeight) return;
+
+      const vidAspect = video.videoWidth / video.videoHeight;
+      const boxAspect = cw / ch;
+      let drawW, drawH, offX, offY;
+      if (vidAspect > boxAspect) {
+        drawW = cw;
+        drawH = cw / vidAspect;
+        offX = 0;
+        offY = (ch - drawH) / 2;
+      } else {
+        drawH = ch;
+        drawW = ch * vidAspect;
+        offY = 0;
+        offX = (cw - drawW) / 2;
+      }
+
+      const mapX = (nx) => offX + (mirrorCam ? 1 - nx : nx) * drawW;
+      const mapY = (ny) => offY + ny * drawH;
+
+      const h = track.hole;
+      const cx = mapX(h.cx);
+      const cy = mapY(h.cy);
+      const pinCx = mapX(h.pin_cx);
+      const pinCy = mapY(h.pin_cy);
+      const outerR = Math.max(6, (h.rx * drawW + h.ry * drawH) / 2);
+      const pinR = Math.max(4, h.pin_r * drawW);
+
+      // Strictly keep live hole-scanning circle INSIDE the big green center reticle (112px -> radius 56px)
+      const reticleCx = cw / 2;
+      const reticleCy = ch / 2;
+      const reticleR = 56;
+      const distFromReticleCenter = Math.hypot(cx - reticleCx, cy - reticleCy);
+      if (distFromReticleCenter > reticleR) {
+        return;
+      }
+
+      ctx.save();
+      // Clip drawing strictly inside the big green reticle circle
+      ctx.beginPath();
+      ctx.arc(reticleCx, reticleCy, reticleR - 2, 0, Math.PI * 2);
+      ctx.clip();
+
+      // Outer cyan scanning ring around the detected hole
+      ctx.strokeStyle = '#00e5ff';
+      ctx.lineWidth = 2.4;
+      ctx.beginPath();
+      ctx.arc(cx, cy, outerR + 3, 0, Math.PI * 2);
+      ctx.stroke();
+
+      // Inner GO-Pin status circle (green if bore OK, red if burr/undersize)
+      ctx.strokeStyle = h.hole_ok ? '#22c55e' : '#ef4444';
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      ctx.arc(pinCx, pinCy, pinR, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    async function pollHole() {
+      while (active) {
+        const video = videoRef.current;
+        if (video && video.readyState >= 2 && video.videoWidth > 0 && !loading) {
+          try {
+            const targetW = Math.min(560, video.videoWidth);
+            const scale = targetW / video.videoWidth;
+            const targetH = Math.max(64, Math.round(video.videoHeight * scale));
+            scratchCanvas.width = targetW;
+            scratchCanvas.height = targetH;
+            const sctx = scratchCanvas.getContext('2d');
+            sctx.drawImage(video, 0, 0, targetW, targetH);
+
+            const blob = await new Promise((resolve) =>
+              scratchCanvas.toBlob(resolve, 'image/jpeg', 0.7)
+            );
+            if (blob && active) {
+              const form = new FormData();
+              form.append('file', blob, 'track.jpg');
+              const resp = await fetch('/api/track', { method: 'POST', body: form });
+              if (resp.ok && active) {
+                const trackData = await resp.json();
+                setLiveHoleInfo(trackData);
+                drawHoleOverlay(trackData);
+              }
+            }
+          } catch {
+            // Ignore transient frame drop
+          }
+        }
+        await new Promise((r) => setTimeout(r, 220));
+      }
+    }
+
+    pollHole();
+    return () => {
+      active = false;
+    };
+  }, [cameraOpen, mirrorCam, loading]);
 
   useEffect(() => {
     // Check backend health & available neural female voice packs
@@ -115,6 +264,7 @@ export default function App() {
     };
   }, []);
 
+  /** Plays spoken female verdict audio via voiceAssistant.js (unless muted, or if `forceSpeak=true`). */
   function announceText(text, forceSpeak = false) {
     if ((!voiceEnabled && !forceSpeak) || !text) return;
     speakFemaleVerdict(text, selectedVoice, {
@@ -123,6 +273,7 @@ export default function App() {
     });
   }
 
+  /** Returns the backend's `voice_announcement` text, or builds a matching English fallback sentence. */
   function buildFallbackSpeech(data) {
     if (!data) return '';
     if (data.voice_announcement) return data.voice_announcement;
@@ -138,6 +289,11 @@ export default function App() {
     return 'Inspection rejected. Hole is undersize with an inner burr defect detected.';
   }
 
+  /**
+   * HOW IT WORKS: Updates the dashboard after an inspection finishes — stores the result,
+   * switches viewer to Annotated Overlay, increments Total/OK/NG counters, prepends to the
+   * 12-item Recent Session Log, and speaks the verdict aloud.
+   */
   function recordInspectionResult(data) {
     setResult(data);
     setViewMode('overlay');
@@ -161,6 +317,11 @@ export default function App() {
     announceText(buildFallbackSpeech(data));
   }
 
+  /**
+   * HOW IT WORKS: Sends any image `File` (drag-drop, file browser, or camera capture) as
+   * `multipart/form-data` to `POST /api/inspect`, shows loading spinner while OpenCV/CNN
+   * runs on the server, and feeds the returned JSON report to `recordInspectionResult()`.
+   */
   async function uploadAndInspect(file) {
     if (!file) return;
     setLoading(true);
@@ -186,6 +347,11 @@ export default function App() {
     }
   }
 
+  /**
+   * HOW IT WORKS: Requests webcam/phone camera access (`navigator.mediaDevices.getUserMedia`,
+   * preferring the rear camera on mobile), lists available video devices for switching,
+   * and attaches the live stream to `<video ref={videoRef} />`.
+   */
   async function startCamera(preferredDeviceId = selectedDeviceId) {
     setError('');
     stopCamera();
@@ -244,6 +410,7 @@ export default function App() {
     }
   }
 
+  /** Stops every active video track so the camera hardware turns off cleanly and ends live tracking. */
   function stopCamera() {
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((t) => t.stop());
@@ -252,6 +419,7 @@ export default function App() {
     setCameraOpen(false);
   }
 
+  /** Copies the current full-resolution `<video>` frame onto a canvas, encodes JPEG, and runs `uploadAndInspect()`. */
   function captureFromCamera() {
     const video = videoRef.current;
     if (!video || video.videoWidth === 0) {
@@ -282,6 +450,7 @@ export default function App() {
     );
   }
 
+  /** Creates a temporary download link to save the annotated overlay JPEG (`JLR_AOI_<status>_<name>.jpg`). */
   function downloadAnnotatedReport() {
     if (!result?.overlay_data_url) return;
     const a = document.createElement('a');
@@ -293,6 +462,7 @@ export default function App() {
     document.body.removeChild(a);
   }
 
+  /** Stops speech playback and clears KPI counters, session history, current result, and error banner. */
   function resetSession() {
     stopFemaleSpeech();
     setIsSpeaking(false);
@@ -310,7 +480,7 @@ export default function App() {
     result?.status === 'OK'
       ? 'APPROVED — PART OK'
       : result?.predicted_class === 'okstickermissing'
-      ? 'REJECTED — HOLE OK, GREEN STICKER MISSING'
+      ? 'REJECTED — HOLE OK, OK STICKER MISSING'
       : !result?.hole?.detected
       ? 'REJECTED — PRIMARY HOLE NOT DETECTED'
       : 'REJECTED — HOLE UNDERSIZE / INNER BURR';
@@ -693,6 +863,14 @@ export default function App() {
                       <div className="camera-reticle-overlay">
                         <div className="reticle-ring" />
                       </div>
+                      <canvas ref={trackCanvasRef} className="camera-track-canvas" />
+                      <div className="camera-track-badge">
+                        {liveHoleInfo?.hole?.detected
+                          ? `SCANNING HOLE: ${
+                              liveHoleInfo.hole.hole_ok ? 'BORE OK' : 'BURR / NG'
+                            } (${liveHoleInfo.inference_ms}ms)`
+                          : 'SCANNING FOR HOLE...'}
+                      </div>
                     </div>
 
                     <div className="d-grid gap-2">
@@ -766,9 +944,9 @@ export default function App() {
               <div className="jlr-subcard p-2 px-3 d-flex align-items-start gap-2">
                 <BsPatchCheckFill className="text-warning mt-1 flex-shrink-0" />
                 <div>
-                  <strong className="text-white">2. Green &ldquo;ACPPL OK&rdquo; Sticker:</strong>
+                  <strong className="text-white">2. Any-Color &ldquo;ACPPL OK&rdquo; Sticker:</strong>
                   <div className="text-slate-muted">
-                    Verified in HSV color space (&ge; <code>1.15&times;</code> bore area) at any 360&deg; angle.
+                    Color-invariant CNN verifier (Green, Yellow, White, Blue, Orange) at any 360&deg; angle.
                   </div>
                 </div>
               </div>
@@ -1169,10 +1347,14 @@ export default function App() {
                       <div className="col-6">
                         <div className="jlr-subcard p-2 px-3">
                           <div className="text-slate-muted" style={{ fontSize: '0.72rem' }}>
-                            Approval Status
+                            Sticker Color &amp; CNN
                           </div>
                           <div className="fw-bold small text-white">
-                            {result.sticker.sticker_ok ? 'Verified Green' : 'Not Detected'}
+                            {result.sticker.sticker_ok
+                              ? `${result.sticker.color_name || 'Verified'} (${Math.round(
+                                  (result.sticker.ocr_confidence ?? 1) * 100
+                                )}%)`
+                              : 'Not Detected'}
                           </div>
                         </div>
                       </div>

@@ -1,0 +1,17 @@
+{
+  "auto_annotated_ok_images": 240,
+  "hard_negative_images": 518,
+  "train_patches": 12680,
+  "val_patches": 1823,
+  "supported_sticker_colors": [
+    "green",
+    "yellow",
+    "white",
+    "blue",
+    "orange",
+    "red",
+    "cyan"
+  ],
+  "best_val_accuracy_pct": 100.0,
+  "weights_path": "C:\\Workplace\\jaguar\\weights\\sticker_ok_cnn.pt"
+}

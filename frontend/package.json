@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite --host 127.0.0.1 --port 5173",
+    "mobile": "set MOBILE=1&& vite",
     "build": "vite build",
     "preview": "vite preview --host 127.0.0.1 --port 5173"
   },
@@ -15,6 +16,7 @@
     "react-icons": "^5.7.0"
   },
   "devDependencies": {
+    "@vitejs/plugin-basic-ssl": "^1.2.0",
     "@vitejs/plugin-react": "^4.3.4",
     "vite": "^5.4.11"
   }

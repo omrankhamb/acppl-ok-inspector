@@ -1,11 +1,34 @@
 """
-FastAPI Backend for Jaguar Land Rover Vision AOI Web Application.
+================================================================================
+FILE: api_server.py
+PURPOSE: FastAPI Web Backend Connecting the React UI to the Hybrid AI Engine.
+================================================================================
 
-Production Live-Inspection Endpoints (Zero Dataset Exposure):
-  - GET  /api/health   : Server, OpenCV engine, and Neural Voice Pack readiness check
-  - GET  /api/voices   : List curated Neural Female Voice Pack profiles
-  - POST /api/tts      : Synthesize natural female voice audio (cached Edge Neural TTS MP3)
-  - POST /api/inspect  : Inspect uploaded or live camera-captured part image
+WHAT THIS FILE DOES (IN SIMPLE ENGLISH):
+Acts as the bridge between the browser dashboard and Python computer vision:
+  - GET  /api/health  : Reports server status, Neural TTS, and CNN readiness.
+  - GET  /api/voices  : Returns available female voice accents for the dropdown.
+  - POST /api/tts     : Converts verdict text into cached MP3 voice audio.
+  - POST /api/track   : Fast live webcam tracker (~12 ms) returning normalized
+                        [0..1] hole & sticker coordinates for real-time overlays.
+  - POST /api/inspect : Runs full Sub-Pixel RANSAC + CNN inspection and returns
+                        JSON measurements plus Base64 JPEG overlay/zoom images.
+  - Static SPA Host   : Serves the built React app from `frontend/dist/`.
+
+LIBRARIES USED AND WHY WE NEED THEM:
+  - asyncio               : Background startup pre-warming of voice MP3 audio.
+  - base64                : Turns JPEG image bytes into text URLs inside JSON.
+  - os                    : Finds `frontend/dist` relative to this file.
+  - asynccontextmanager   : Manages FastAPI startup/shutdown background tasks.
+  - dataclasses.asdict    : Converts InspectionResult dataclasses into JSON dicts.
+  - typing                : Type hints (Dict, List, Tuple).
+  - cv2 (OpenCV)          : Decodes uploaded image bytes, crops bore zoom, encodes JPEG.
+  - numpy (np)            : Wraps raw HTTP bytes into a uint8 array for OpenCV.
+  - fastapi               : Web API framework, file upload handling, CORS, static host.
+  - pydantic.BaseModel    : Validates incoming JSON body for POST /api/tts.
+  - inspector             : Imports JaguarInspector & InspectionResult.
+  - edge_tts (optional)   : Microsoft Edge Neural Female Voice MP3 synthesis.
+  - uvicorn (in __main__) : ASGI server hosting FastAPI on http://127.0.0.1:8000.
 """
 
 from __future__ import annotations
@@ -34,6 +57,8 @@ try:
 except ImportError:
     HAS_EDGE_TTS = False
 
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 FEMALE_VOICE_PACKS: List[Dict[str, str]] = [
     {
@@ -65,13 +90,12 @@ FEMALE_VOICE_PACKS: List[Dict[str, str]] = [
 ALLOWED_VOICE_IDS = {v["id"] for v in FEMALE_VOICE_PACKS}
 DEFAULT_FEMALE_VOICE = "en-US-AriaNeural"
 
-# In-memory MP3 cache for instant (<1 ms) repeat playback
 _TTS_CACHE: Dict[Tuple[str, str], bytes] = {}
 _MAX_TTS_CACHE = 128
 
 STANDARD_ANNOUNCEMENTS = {
-    "ok": "Inspection passed. The hole bore is clean, and the green O K approval sticker is present.",
-    "sticker_missing": "Inspection rejected. The hole bore is okay, but the green O K sticker is missing.",
+    "ok": "Inspection passed. The hole bore is clean, and the O K approval sticker is verified.",
+    "sticker_missing": "Inspection rejected. The hole bore is okay, but the O K approval sticker is missing.",
     "hole_missing": "Inspection rejected. Primary inspection hole was not detected or is blocked.",
     "hole_burr": "Inspection rejected. Hole is undersize with an inner burr defect detected.",
     "welcome": "Jaguar Land Rover vision inspection assistant ready.",
@@ -79,7 +103,12 @@ STANDARD_ANNOUNCEMENTS = {
 
 
 async def synthesize_female_tts(text: str, voice_id: str) -> bytes:
-    """Generate MP3 audio bytes using Microsoft Neural Female Voice with in-memory caching."""
+    """
+    HOW IT WORKS:
+    Checks `_TTS_CACHE` (RAM dictionary) first for instant (<1 ms) repeat playback.
+    If not cached yet, streams MP3 audio chunks from Microsoft Edge Neural TTS
+    (`edge_tts.Communicate`), saves them in cache (up to 128 entries), and returns bytes.
+    """
     if not HAS_EDGE_TTS:
         raise RuntimeError("edge_tts is not installed")
     clean_text = text.strip()[:360]
@@ -107,7 +136,7 @@ async def synthesize_female_tts(text: str, voice_id: str) -> bytes:
 
 
 async def _prewarm_default_voice() -> None:
-    """Pre-cache standard verdict phrases in background so first inspection plays with zero delay."""
+    """Pre-generates MP3 audio for the 5 standard verdicts at startup so first inspection speaks instantly."""
     if not HAS_EDGE_TTS:
         return
     for phrase in STANDARD_ANNOUNCEMENTS.values():
@@ -119,6 +148,7 @@ async def _prewarm_default_voice() -> None:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    """FastAPI startup/shutdown hook: starts `_prewarm_default_voice()` in background without blocking boot."""
     task = asyncio.create_task(_prewarm_default_voice())
     yield
     if not task.done():
@@ -126,8 +156,8 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(
-    title="Jaguar Land Rover Vision AOI API",
-    version="2.0.0",
+    title="Jaguar Land Rover Hybrid Vision AOI API",
+    version="3.0.0",
     lifespan=lifespan,
 )
 
@@ -143,6 +173,7 @@ inspector = JaguarInspector()
 
 
 def build_voice_announcement(res: InspectionResult) -> str:
+    """Maps an InspectionResult verdict to its clear spoken English announcement sentence."""
     if res.status == "OK":
         return STANDARD_ANNOUNCEMENTS["ok"]
     if res.predicted_class == "okstickermissing":
@@ -155,7 +186,12 @@ def build_voice_announcement(res: InspectionResult) -> str:
 def encode_jpeg_data_url(
     bgr_img: np.ndarray, max_width: int = 1600, quality: int = 90
 ) -> str:
-    """Resize if needed and encode BGR numpy array to base64 JPEG data URL."""
+    """
+    HOW IT WORKS:
+    Optionally shrinks wide images, compresses the OpenCV BGR array to JPEG, and
+    encodes it as a Base64 Data URL (`data:image/jpeg;base64,...`) so React can
+    render it directly inside `<img src={...} />` without saving temp files.
+    """
     h, w = bgr_img.shape[:2]
     if w > max_width:
         scale = max_width / float(w)
@@ -172,7 +208,12 @@ def encode_jpeg_data_url(
 
 
 def extract_bore_zoom_data_url(overlay: np.ndarray, hole_bbox: tuple) -> str:
-    """Extract a clean 380x380 zoomed view around the detected hole from the normalized overlay image."""
+    """
+    HOW IT WORKS:
+    Crops a padded square around the detected hole (`hole_bbox`) from the annotated
+    overlay, resizes it cleanly to 380x380 px, and returns it as a Base64 JPEG URL
+    for the dashboard's dedicated 2x Bore Rim Zoom preview card.
+    """
     h, w = overlay.shape[:2]
     hx, hy, hbw, hbh = hole_bbox
     if hbw <= 0 or hbh <= 0:
@@ -191,6 +232,12 @@ def extract_bore_zoom_data_url(overlay: np.ndarray, hole_bbox: tuple) -> str:
 
 
 def build_inspection_payload(img: np.ndarray, filename: str) -> dict:
+    """
+    HOW IT WORKS:
+    Runs `inspector.inspect_image(..., return_overlay=True)`, converts the dataclass
+    result to a JSON dict via `asdict()`, and attaches the spoken sentence plus the
+    3 Base64 JPEG images (`overlay_data_url`, `original_data_url`, `bore_zoom_data_url`).
+    """
     res, overlay = inspector.inspect_image(img, filename=filename, return_overlay=True)
     res_dict = asdict(res)
     res_dict["voice_announcement"] = build_voice_announcement(res)
@@ -208,15 +255,18 @@ def build_inspection_payload(img: np.ndarray, filename: str) -> dict:
 
 @app.get("/api/health")
 def health() -> dict:
+    """Returns server readiness, Edge TTS availability, and whether StickerOKNet CNN loaded."""
     return {
         "status": "ok",
-        "service": "Jaguar Land Rover Vision AOI",
+        "service": "Jaguar Land Rover Hybrid Vision AOI v3",
         "neural_tts_available": HAS_EDGE_TTS,
+        "sticker_cnn_loaded": inspector.sticker_detector.model is not None,
     }
 
 
 @app.get("/api/voices")
 def list_female_voices() -> dict:
+    """Returns the list of female neural voice accents to populate the UI dropdown menu."""
     return {
         "default": DEFAULT_FEMALE_VOICE,
         "neural_available": HAS_EDGE_TTS,
@@ -224,6 +274,13 @@ def list_female_voices() -> dict:
     }
 
 
+# ==============================================================================
+# CLASS: TTSRequest (inherits from Pydantic BaseModel)
+# ==============================================================================
+# SIMPLE EXPLANATION:
+# Defines the exact JSON shape expected by POST /api/tts:
+#   - `text`  : The sentence to speak aloud.
+#   - `voice` : The chosen female voice ID (defaults to US Aria Neural).
 class TTSRequest(BaseModel):
     text: str
     voice: str = DEFAULT_FEMALE_VOICE
@@ -231,6 +288,7 @@ class TTSRequest(BaseModel):
 
 @app.post("/api/tts")
 async def tts_endpoint(req: TTSRequest) -> Response:
+    """Receives `{text, voice}` JSON and returns raw `audio/mpeg` MP3 voice bytes."""
     if not HAS_EDGE_TTS:
         raise HTTPException(
             status_code=503, detail="Neural TTS unavailable; use browser female voice."
@@ -242,8 +300,32 @@ async def tts_endpoint(req: TTSRequest) -> Response:
         raise HTTPException(status_code=502, detail=f"Neural TTS synthesis error: {exc}")
 
 
+@app.post("/api/track")
+async def track_camera_frame(file: UploadFile = File(...)) -> dict:
+    """
+    HOW IT WORKS:
+    Lightweight endpoint polled repeatedly while the live webcam is open.
+    Decodes a small JPEG frame and calls `inspector.track_live_frame(img)`,
+    returning ONLY tiny JSON coordinates (~12 ms) so live overlay rings stay smooth.
+    """
+    raw_bytes = await file.read()
+    if not raw_bytes:
+        raise HTTPException(status_code=400, detail="Empty frame")
+    arr = np.frombuffer(raw_bytes, dtype=np.uint8)
+    img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    if img is None:
+        raise HTTPException(status_code=400, detail="Invalid frame")
+    return inspector.track_live_frame(img)
+
+
 @app.post("/api/inspect")
 async def inspect_uploaded_image(file: UploadFile = File(...)) -> dict:
+    """
+    HOW IT WORKS:
+    Main inspection endpoint called on file upload or camera Capture button click.
+    Reads raw upload bytes -> decodes with `cv2.imdecode` (rejects empty/corrupt files
+    with HTTP 400) -> returns full JSON report + annotated Base64 images.
+    """
     raw_bytes = await file.read()
     if not raw_bytes:
         raise HTTPException(status_code=400, detail="Uploaded image file is empty.")
@@ -258,8 +340,8 @@ async def inspect_uploaded_image(file: UploadFile = File(...)) -> dict:
     return build_inspection_payload(img, filename=fname)
 
 
-# Serve built React frontend
-FRONTEND_DIST = r"C:\jaguar\frontend\dist"
+# Serve built React frontend relative to current project directory
+FRONTEND_DIST = os.path.join(BASE_DIR, "frontend", "dist")
 if os.path.isdir(FRONTEND_DIST):
     app.mount(
         "/assets",
@@ -269,6 +351,7 @@ if os.path.isdir(FRONTEND_DIST):
 
     @app.get("/{full_path:path}")
     def serve_spa(full_path: str):
+        """Serves built React assets directly, or `index.html` for any frontend SPA route."""
         target = os.path.join(FRONTEND_DIST, full_path)
         if full_path and os.path.isfile(target):
             return FileResponse(target)
