@@ -427,6 +427,7 @@ class JaguarInspector:
         invert: bool,
         mode_name: str,
         require_ring_contrast: bool = False,
+        exclude_poly: Optional[np.ndarray] = None,
     ) -> Tuple[Optional[HoleMetrics], Optional[dict]]:
         """
         HOW THIS FUNCTION WORKS (STEP-BY-STEP):
@@ -467,6 +468,9 @@ class JaguarInspector:
             aspect = bw / float(max(bh, 1))
             if not (self.cfg.min_hole_aspect < aspect < self.cfg.max_hole_aspect):
                 continue
+            if exclude_poly is not None:
+                if cv2.pointPolygonTest(exclude_poly, (float(x + bw * 0.5), float(y + bh * 0.5)), False) >= 0:
+                    continue
 
             comp = (labels[y : y + bh, x : x + bw] == i).astype(np.uint8) * 255
             cnts, _ = cv2.findContours(
@@ -705,7 +709,10 @@ class JaguarInspector:
         return best_hole, best_draw
 
     def _inspect_hole(
-        self, img: np.ndarray, is_resized: bool = False
+        self,
+        img: np.ndarray,
+        is_resized: bool = False,
+        exclude_poly: Optional[np.ndarray] = None,
     ) -> Tuple[HoleMetrics, Optional[dict]]:
         """
         HOW THIS FUNCTION WORKS (3-PASS LIGHTING STRATEGY):
@@ -732,6 +739,7 @@ class JaguarInspector:
             invert=False,
             mode_name="backlit_140",
             require_ring_contrast=False,
+            exclude_poly=exclude_poly,
         )
         if hole is not None:
             return hole, draw
@@ -757,6 +765,7 @@ class JaguarInspector:
                 invert=False,
                 mode_name=f"clahe_otsu_{int(tv)}",
                 require_ring_contrast=True,
+                exclude_poly=exclude_poly,
             )
             if hole is not None:
                 return hole, draw
@@ -777,11 +786,46 @@ class JaguarInspector:
                     invert=True,
                     mode_name=f"dark_hole_{int(tv)}",
                     require_ring_contrast=True,
+                    exclude_poly=exclude_poly,
                 )
                 if hole is not None:
                     return hole, draw
 
         return HoleMetrics(detected=False, hole_ok=False), None
+
+    def _run_two_stage(
+        self, work_img: np.ndarray, is_resized: bool
+    ) -> Tuple[HoleMetrics, Optional[dict], StickerMetrics, Optional[np.ndarray]]:
+        """Run hole + sticker inspection and exclude any hole candidate inside the green sticker box."""
+        hole_metrics, hole_draw = self._inspect_hole(work_img, is_resized=is_resized)
+        sticker_metrics, sticker_box = self._inspect_sticker(
+            work_img,
+            hole_center_xy=hole_metrics.center_xy if hole_metrics.detected else (0.0, 0.0),
+            hole_area_px=hole_metrics.area_px if hole_metrics.detected else 0.0,
+        )
+
+        # Spatial exclusion guard: never treat anything inside the verified sticker box (e.g. 'O' in 'OK') as a hole
+        if (
+            hole_metrics.detected
+            and sticker_box is not None
+            and cv2.pointPolygonTest(
+                sticker_box,
+                (float(hole_metrics.center_xy[0]), float(hole_metrics.center_xy[1])),
+                False,
+            )
+            >= 0
+        ):
+            hole_metrics, hole_draw = self._inspect_hole(
+                work_img, is_resized=is_resized, exclude_poly=sticker_box
+            )
+            if hole_metrics.detected and hole_metrics.area_px > 0 and sticker_metrics.sticker_ok:
+                ratio = sticker_metrics.area_px / hole_metrics.area_px
+                sticker_metrics.sticker_to_hole_ratio = round(ratio, 2)
+                min_area = max(2200.0, self.cfg.min_sticker_to_hole_ratio * hole_metrics.area_px)
+                if sticker_metrics.area_px < min_area:
+                    sticker_metrics.sticker_ok = False
+
+        return hole_metrics, hole_draw, sticker_metrics, sticker_box
 
     def inspect_image(
         self,
@@ -807,13 +851,8 @@ class JaguarInspector:
         work_img, work_scale = self.normalize_working_image(img)
         work_h, work_w = work_img.shape[:2]
 
-        hole_metrics, hole_draw = self._inspect_hole(
+        hole_metrics, hole_draw, sticker_metrics, sticker_box = self._run_two_stage(
             work_img, is_resized=(work_scale != 1.0)
-        )
-        sticker_metrics, sticker_box = self._inspect_sticker(
-            work_img,
-            hole_center_xy=hole_metrics.center_xy if hole_metrics.detected else (0.0, 0.0),
-            hole_area_px=hole_metrics.area_px if hole_metrics.detected else 0.0,
         )
 
         # Priority Decision Logic:
@@ -886,11 +925,8 @@ class JaguarInspector:
         work_img, _ = self.normalize_working_image(img, target_long_edge=960)
         wh, ww = work_img.shape[:2]
 
-        hole_m, hole_draw = self._inspect_hole(work_img, is_resized=True)
-        sticker_m, sticker_box = self._inspect_sticker(
-            work_img,
-            hole_center_xy=hole_m.center_xy if hole_m.detected else (0.0, 0.0),
-            hole_area_px=hole_m.area_px if hole_m.detected else 0.0,
+        hole_m, hole_draw, sticker_m, sticker_box = self._run_two_stage(
+            work_img, is_resized=True
         )
 
         if not hole_m.detected:
