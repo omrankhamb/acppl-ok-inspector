@@ -102,6 +102,126 @@ export default function App() {
   const mobileSnapInputRef = useRef(null);
   const [liveHoleInfo, setLiveHoleInfo] = useState(null);
 
+  // Baumer VCXU-32C Industrial Camera state
+  const [baumerStatus, setBaumerStatus] = useState({
+    neoapi_installed: false,
+    connected: false,
+    exposure: 100000,
+    gain: 0,
+  });
+  const [baumerFrameUrl, setBaumerFrameUrl] = useState('');
+  const [baumerBusy, setBaumerBusy] = useState(false);
+
+  // Poll live Baumer preview frame when Baumer tab is open and camera is connected
+  useEffect(() => {
+    if (acquireTab !== 'baumer' || !baumerStatus.connected) return;
+    let active = true;
+    let lastObjUrl = null;
+
+    async function pollBaumer() {
+      while (active) {
+        if (!loading) {
+          try {
+            const resp = await fetch(`/api/baumer/frame?t=${Date.now()}`);
+            if (resp.ok && active) {
+              const blob = await resp.blob();
+              const objUrl = URL.createObjectURL(blob);
+              if (lastObjUrl) URL.revokeObjectURL(lastObjUrl);
+              lastObjUrl = objUrl;
+              setBaumerFrameUrl(objUrl);
+            }
+          } catch {
+            // Ignore transient frame drop
+          }
+        }
+        await new Promise((r) => setTimeout(r, 140));
+      }
+    }
+
+    pollBaumer();
+    return () => {
+      active = false;
+      if (lastObjUrl) URL.revokeObjectURL(lastObjUrl);
+    };
+  }, [acquireTab, baumerStatus.connected, loading]);
+
+  async function refreshBaumerStatus() {
+    try {
+      const r = await fetch('/api/baumer/status');
+      if (r.ok) {
+        const data = await r.json();
+        setBaumerStatus((prev) => ({ ...prev, ...data }));
+      }
+    } catch {
+      // Ignore
+    }
+  }
+
+  async function connectBaumer() {
+    setBaumerBusy(true);
+    setError('');
+    try {
+      const resp = await fetch('/api/baumer/connect', { method: 'POST' });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        throw new Error(data.detail || 'Could not connect to Baumer camera.');
+      }
+      setBaumerStatus((prev) => ({ ...prev, ...data }));
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBaumerBusy(false);
+    }
+  }
+
+  async function disconnectBaumer() {
+    setBaumerBusy(true);
+    try {
+      const resp = await fetch('/api/baumer/disconnect', { method: 'POST' });
+      if (resp.ok) {
+        const data = await resp.json();
+        setBaumerStatus((prev) => ({ ...prev, ...data }));
+      }
+      setBaumerFrameUrl('');
+    } finally {
+      setBaumerBusy(false);
+    }
+  }
+
+  async function updateBaumerSetting(patch) {
+    try {
+      const resp = await fetch('/api/baumer/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      });
+      if (resp.ok) {
+        const data = await resp.json();
+        setBaumerStatus((prev) => ({ ...prev, ...data }));
+      }
+    } catch {
+      // Ignore
+    }
+  }
+
+  async function captureAndInspectBaumer() {
+    setLoading(true);
+    setError('');
+    try {
+      const resp = await fetch('/api/baumer/inspect', { method: 'POST' });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        throw new Error(data.detail || 'Baumer capture & inspection failed.');
+      }
+      setApiOnline(true);
+      recordInspectionResult(data);
+    } catch (err) {
+      setError(err.message || 'Baumer capture failed.');
+    } finally {
+      setLoading(false);
+    }
+  }
+
   // Gentle live hole-scanning circle overlay (runs alongside green center reticle without flooding Wi-Fi)
   useEffect(() => {
     if (!cameraOpen) {
@@ -764,12 +884,133 @@ export default function App() {
                   }}
                 >
                   <BsCameraVideoFill />
-                  <span>Live Camera</span>
+                  <span>Webcam</span>
+                </button>
+              </li>
+              <li className="nav-item">
+                <button
+                  type="button"
+                  className={`nav-link d-inline-flex align-items-center justify-content-center gap-2 ${
+                    acquireTab === 'baumer' ? 'active' : ''
+                  }`}
+                  onClick={() => {
+                    stopCamera();
+                    setAcquireTab('baumer');
+                    refreshBaumerStatus();
+                  }}
+                >
+                  <BsBullseye />
+                  <span>Baumer Cam</span>
                 </button>
               </li>
             </ul>
 
-            {acquireTab === 'upload' ? (
+            {acquireTab === 'baumer' ? (
+              <div>
+                {baumerStatus.connected ? (
+                  <>
+                    <div className="camera-viewport mb-3">
+                      {baumerFrameUrl ? (
+                        <img
+                          src={baumerFrameUrl}
+                          alt="Baumer VCXU-32C Live"
+                          style={{ width: '100%', maxHeight: 300, objectFit: 'contain', display: 'block', background: '#000' }}
+                        />
+                      ) : (
+                        <div className="p-5 text-center text-slate-muted small">
+                          Waiting for Baumer frame...
+                        </div>
+                      )}
+                      <div className="camera-reticle-overlay">
+                        <div className="reticle-ring" />
+                      </div>
+                      <div className="camera-track-badge">
+                        BAUMER VCXU-32C CONNECTED
+                      </div>
+                    </div>
+
+                    <div className="jlr-subcard p-2 px-3 mb-3 small">
+                      <div className="d-flex justify-content-between text-slate-muted mb-1">
+                        <span>Exposure (&micro;s)</span>
+                        <strong className="text-white">
+                          {Math.round(baumerStatus.exposure ?? 100000)}
+                        </strong>
+                      </div>
+                      <input
+                        type="range"
+                        className="form-range mb-2"
+                        min="10000"
+                        max="250000"
+                        step="5000"
+                        value={baumerStatus.exposure ?? 100000}
+                        onChange={(e) => {
+                          const val = Number(e.target.value);
+                          setBaumerStatus((p) => ({ ...p, exposure: val }));
+                          updateBaumerSetting({ exposure: val });
+                        }}
+                      />
+                      <div className="d-flex justify-content-between text-slate-muted mb-1">
+                        <span>Gain</span>
+                        <strong className="text-white">
+                          {Number(baumerStatus.gain ?? 0).toFixed(1)}
+                        </strong>
+                      </div>
+                      <input
+                        type="range"
+                        className="form-range mb-0"
+                        min="0"
+                        max="20"
+                        step="0.5"
+                        value={baumerStatus.gain ?? 0}
+                        onChange={(e) => {
+                          const val = Number(e.target.value);
+                          setBaumerStatus((p) => ({ ...p, gain: val }));
+                          updateBaumerSetting({ gain: val });
+                        }}
+                      />
+                    </div>
+
+                    <div className="d-grid gap-2">
+                      <button
+                        type="button"
+                        className="btn btn-success fw-semibold py-2 d-inline-flex align-items-center justify-content-center gap-2"
+                        disabled={loading}
+                        onClick={captureAndInspectBaumer}
+                      >
+                        <BsCameraFill />
+                        <span>Capture &amp; Inspect (Baumer)</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-outline-danger d-inline-flex align-items-center justify-content-center gap-1"
+                        disabled={baumerBusy}
+                        onClick={disconnectBaumer}
+                      >
+                        <BsCameraVideoOffFill />
+                        <span>Disconnect Baumer</span>
+                      </button>
+                    </div>
+                  </>
+                ) : (
+                  <div className="jlr-subcard p-4 text-center">
+                    <BsBullseye className="fs-1 text-info mb-2" />
+                    <h3 className="h6 fw-bold text-white mb-1">Baumer VCXU-32C Camera</h3>
+                    <p className="small text-slate-muted mb-3">
+                      Close Baumer Camera Explorer first, then click Connect to stream live 2048&times;1536 BGR8 frames directly into the inspector.
+                    </p>
+                    <button
+                      type="button"
+                      className="btn btn-primary fw-semibold px-4 d-inline-flex align-items-center gap-2"
+                      disabled={baumerBusy}
+                      onClick={connectBaumer}
+                    >
+                      <BsBullseye />
+                      <span>{baumerBusy ? 'Connecting...' : 'Connect Baumer Camera'}</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            ) : acquireTab === 'upload' ? (
               <>
                 <div
                   className={`upload-dropzone mb-3 ${dragActive ? 'drag-active' : ''}`}

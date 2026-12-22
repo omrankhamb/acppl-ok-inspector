@@ -36,9 +36,10 @@ from __future__ import annotations
 import asyncio
 import base64
 import os
+import time
 from contextlib import asynccontextmanager
 from dataclasses import asdict
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -48,6 +49,7 @@ from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from baumer_camera import HAS_NEOAPI, BaumerCamera
 from inspector import InspectionResult, JaguarInspector
 
 try:
@@ -153,6 +155,7 @@ async def lifespan(_app: FastAPI):
     yield
     if not task.done():
         task.cancel()
+    baumer_cam.close()
 
 
 app = FastAPI(
@@ -170,6 +173,7 @@ app.add_middleware(
 )
 
 inspector = JaguarInspector()
+baumer_cam = BaumerCamera(auto_connect=False)
 
 
 def build_voice_announcement(res: InspectionResult) -> str:
@@ -338,6 +342,91 @@ async def inspect_uploaded_image(file: UploadFile = File(...)) -> dict:
         )
     fname = file.filename or "captured_image.jpg"
     return build_inspection_payload(img, filename=fname)
+
+
+# --- Baumer VCXU-32C Industrial Camera Endpoints ---
+class BaumerConnectRequest(BaseModel):
+    serial_number: Optional[str] = None
+
+
+class BaumerSettingsRequest(BaseModel):
+    exposure: Optional[float] = None
+    gain: Optional[float] = None
+
+
+def _baumer_status_payload() -> dict:
+    connected = baumer_cam.is_connected()
+    return {
+        "neoapi_installed": HAS_NEOAPI,
+        "connected": connected,
+        "serial_number": baumer_cam.serial_number,
+        "exposure": baumer_cam.get_exposure() if connected else None,
+        "gain": baumer_cam.get_gain() if connected else None,
+        "last_error": baumer_cam.last_error,
+    }
+
+
+@app.get("/api/baumer/status")
+def baumer_status() -> dict:
+    return _baumer_status_payload()
+
+
+@app.post("/api/baumer/connect")
+def baumer_connect(req: Optional[BaumerConnectRequest] = None) -> dict:
+    sn = req.serial_number if req else None
+    ok = baumer_cam.connect(serial_number=sn)
+    payload = _baumer_status_payload()
+    if not ok:
+        raise HTTPException(
+            status_code=503,
+            detail=payload["last_error"] or "Failed to connect to Baumer camera.",
+        )
+    return payload
+
+
+@app.post("/api/baumer/disconnect")
+def baumer_disconnect() -> dict:
+    baumer_cam.close()
+    return _baumer_status_payload()
+
+
+@app.post("/api/baumer/settings")
+def baumer_settings(req: BaumerSettingsRequest) -> dict:
+    if not baumer_cam.is_connected():
+        raise HTTPException(status_code=503, detail="Baumer camera is not connected.")
+    if req.exposure is not None:
+        baumer_cam.set_exposure(req.exposure)
+    if req.gain is not None:
+        baumer_cam.set_gain(req.gain)
+    return _baumer_status_payload()
+
+
+@app.get("/api/baumer/frame")
+def baumer_live_frame() -> Response:
+    if not baumer_cam.is_connected():
+        raise HTTPException(status_code=503, detail="Baumer camera is not connected.")
+    frame = baumer_cam.get_frame()
+    if frame is None:
+        raise HTTPException(status_code=504, detail="No frame received from Baumer camera.")
+    h, w = frame.shape[:2]
+    if w > 1024:
+        sc = 1024.0 / float(w)
+        frame = cv2.resize(frame, (1024, int(round(h * sc))), interpolation=cv2.INTER_AREA)
+    ok, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 80])
+    if not ok:
+        raise HTTPException(status_code=500, detail="Failed to encode Baumer live frame.")
+    return Response(content=buf.tobytes(), media_type="image/jpeg")
+
+
+@app.post("/api/baumer/inspect")
+def baumer_capture_and_inspect() -> dict:
+    if not baumer_cam.is_connected():
+        raise HTTPException(status_code=503, detail="Baumer camera is not connected.")
+    frame = baumer_cam.get_frame()
+    if frame is None:
+        raise HTTPException(status_code=504, detail="Failed to capture frame from Baumer camera.")
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    return build_inspection_payload(frame, filename=f"baumer_{stamp}.bmp")
 
 
 # Serve built React frontend relative to current project directory
